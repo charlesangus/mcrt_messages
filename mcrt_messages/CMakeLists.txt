@@ -13,6 +13,7 @@ target_sources(${component}
     PRIVATE
         BaseFrame.cc
         CreditUpdate.cc
+        DeepFrame.cc
         JSONMessage.cc
         JSONUtils.cc
         GenericMessage.cc
@@ -34,6 +35,7 @@ set_property(TARGET ${component}
     PROPERTY PUBLIC_HEADER
         BaseFrame.h
         CreditUpdate.h
+        DeepFrame.h
         JSONMessage.h
         JSONUtils.h
         GenericMessage.h
@@ -72,6 +74,10 @@ McrtMessages_cxx_compile_definitions(${component})
 McrtMessages_cxx_compile_features(${component})
 McrtMessages_cxx_compile_options(${component})
 McrtMessages_link_options(${component})
+
+if(BUILD_TESTING AND ${PROJECT_NAME_UPPER}_BUILD_TESTING)
+    add_subdirectory(tests)
+endif()
 
 # -------------------------------------
 # Install the target and the export set
