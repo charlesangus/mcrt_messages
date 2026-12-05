@@ -5,6 +5,10 @@
 
 #include <message_api/MessageFormatError.h>
 
+#include <algorithm>
+#include <limits>
+#include <string>
+
 namespace mcrt {
 
 ARRAS_CONTENT_IMPL(DeepFrame);
@@ -28,6 +32,53 @@ readRaw(arras4::api::DataInStream& in, void* buf, size_t len)
 {
     if (len && in.read(buf, len) != len) {
         throw arras4::api::MessageFormatError("DeepFrame: truncated payload");
+    }
+}
+
+[[noreturn]] void
+reject(const char* why)
+{
+    throw arras4::api::MessageFormatError(std::string("DeepFrame: ") + why);
+}
+
+uint64_t
+checkedAdd(uint64_t a, uint64_t b)
+{
+    uint64_t r;
+    if (__builtin_add_overflow(a, b, &r)) {
+        reject("sample count overflows");
+    }
+    return r;
+}
+
+uint64_t
+checkedMul(uint64_t a, uint64_t b)
+{
+    uint64_t r;
+    if (__builtin_mul_overflow(a, b, &r)) {
+        reject("sample count overflows");
+    }
+    return r;
+}
+
+// The stream cannot tell how many payload bytes remain, so a wire count is trusted only as far as its bytes
+// arrive: the array grows a chunk at a time, at most doubling, and a truncated payload throws before a lying
+// count can allocate much more than was actually received.
+template <typename T>
+void
+readArray(arras4::api::DataInStream& in, std::vector<T>& v, uint64_t count)
+{
+    constexpr uint64_t kChunk = (uint64_t(1) << 20) / sizeof(T);
+    if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+        reject("array too large");
+    }
+    v.clear();
+    uint64_t have = 0;
+    while (have < count) {
+        const uint64_t step = std::min(count - have, std::max(kChunk, have));
+        v.resize(size_t(have + step));
+        readRaw(in, v.data() + have, size_t(step) * sizeof(T));
+        have += step;
     }
 }
 
@@ -67,29 +118,52 @@ void
 DeepFrame::deserialize(arras4::api::DataInStream& in, unsigned)
 {
     in >> mFrameId >> mWidth >> mHeight;
+    if (mWidth > kMaxDimension || mHeight > kMaxDimension) {
+        reject("frame size exceeds the protocol limit");
+    }
     readWindow(in, mAperture);
     readWindow(in, mRegion);
+
     uint32_t nameCount = 0;
     in >> nameCount;
-    mChannelNames.resize(nameCount);
-    for (std::string& name : mChannelNames) {
-        in >> name;
+    if (nameCount > kMaxChannels) {
+        reject("too many channels");
     }
-    in >> mBandIndex >> mBandCount >> mRowBegin >> mRowEnd;
-    if (mRowBegin > mRowEnd || mRowEnd > mHeight) {
-        throw arras4::api::MessageFormatError("DeepFrame: band rows lie outside the frame");
+    mChannelNames.assign(nameCount, std::string());
+    for (std::string& name : mChannelNames) {
+        uint32_t length = 0;
+        in >> length;
+        if (length > kMaxChannelNameLength) {
+            reject("channel name too long");
+        }
+        name.resize(length);
+        readRaw(in, &name[0], length);
     }
 
-    mCounts.resize(bandPixelCount());
-    readRaw(in, mCounts.data(), mCounts.size() * sizeof(uint32_t));
+    in >> mBandIndex >> mBandCount >> mRowBegin >> mRowEnd;
+    if (mBandCount == 0) {
+        if (mBandIndex != 0 || mRowBegin != 0 || mRowEnd != 0) {
+            reject("a frame without deep carries rows");
+        }
+    } else if (mWidth == 0 || mBandCount > mHeight || mBandIndex >= mBandCount || mRowBegin >= mRowEnd ||
+               mRowEnd > mHeight) {
+        reject("band lies outside the frame");
+    }
+
+    readArray(in, mCounts, bandPixelCount());
+
+    uint64_t samples = 0;
+    for (uint32_t c : mCounts) {
+        samples = checkedAdd(samples, c);
+    }
+    const uint64_t expectedFloats = checkedMul(samples, mChannelNames.size());
 
     uint64_t sampleFloats = 0;
     in >> sampleFloats;
-    if (sampleFloats != bandSampleCount() * mChannelNames.size()) {
-        throw arras4::api::MessageFormatError("DeepFrame: sample data does not match the counts");
+    if (sampleFloats != expectedFloats) {
+        reject("sample data does not match the counts");
     }
-    mSamples.resize(sampleFloats);
-    readRaw(in, mSamples.data(), mSamples.size() * sizeof(float));
+    readArray(in, mSamples, sampleFloats);
 }
 
 size_t

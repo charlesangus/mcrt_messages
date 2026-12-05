@@ -37,6 +37,11 @@ public:
         int32_t mMaxY = 0;
     };
 
+    // Protocol limits a received message must keep within.
+    static constexpr uint32_t kMaxChannels = 64;
+    static constexpr uint32_t kMaxChannelNameLength = 256;
+    static constexpr uint32_t kMaxDimension = 1u << 16;
+
     uint32_t bandRowCount() const { return mRowEnd - mRowBegin; }
     uint64_t bandPixelCount() const { return uint64_t(mWidth) * bandRowCount(); }
     uint64_t bandSampleCount() const;

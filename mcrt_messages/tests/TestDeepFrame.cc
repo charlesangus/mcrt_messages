@@ -283,6 +283,168 @@ testRejectsMismatch()
     check(threw, "a truncated payload is rejected");
 }
 
+// A hand-written payload, for headers serialize() would never produce.
+struct Wire {
+    uint32_t width = 2;
+    uint32_t height = 1;
+    uint32_t nameCount = 3;
+    std::vector<std::string> names{"Z", "ZBack", "A"};
+    uint32_t bandIndex = 0;
+    uint32_t bandCount = 1;
+    uint32_t rowBegin = 0;
+    uint32_t rowEnd = 1;
+    std::vector<uint32_t> counts{1, 0};
+    bool writeSampleFloats = true;
+    uint64_t sampleFloats = 3;
+    std::vector<float> samples{1.0f, 1.0f, 0.5f};
+
+    std::vector<unsigned char> bytes() const
+    {
+        BufferOut out;
+        out << uint32_t(9) << width << height;
+        for (int i = 0; i < 8; ++i) {
+            out << int32_t(0);
+        }
+        out << nameCount;
+        for (const std::string& name : names) {
+            out << name;
+        }
+        out << bandIndex << bandCount << rowBegin << rowEnd;
+        out.write(counts.data(), counts.size() * sizeof(uint32_t));
+        if (writeSampleFloats) {
+            out << sampleFloats;
+            out.write(samples.data(), samples.size() * sizeof(float));
+        }
+        return out.mBytes;
+    }
+};
+
+bool
+rejects(const std::vector<unsigned char>& bytes, size_t size)
+{
+    try {
+        BufferIn in(bytes, size);
+        mcrt::DeepFrame got;
+        got.deserialize(in, 0);
+    } catch (const MessageFormatError&) {
+        return true;
+    }
+    return false;
+}
+
+bool
+rejects(const Wire& w)
+{
+    const std::vector<unsigned char> bytes = w.bytes();
+    return rejects(bytes, bytes.size());
+}
+
+void
+testWireBaseline()
+{
+    check(!rejects(Wire()), "the hand-written baseline payload is accepted");
+}
+
+void
+testRejectsHugeCounts()
+{
+    // 2 x (2^32 - 1) samples of 3 channels: about 100 GiB of floats the payload does not carry.
+    Wire w;
+    w.counts = {0xffffffffu, 0xffffffffu};
+    w.sampleFloats = uint64_t(0xffffffffu) * 2 * 3;
+    w.samples.clear();
+    check(rejects(w), "huge counts whose samples never arrive are rejected without allocating them");
+
+    w.sampleFloats = (uint64_t(0xffffffffu) * 2 * 3) & 0xffffffffu;
+    w.samples.assign(size_t(w.sampleFloats % 4096), 0.0f);
+    check(rejects(w), "a sample count that only matches the counts modulo 2^32 is rejected");
+}
+
+void
+testRejectsOversizedNames()
+{
+    Wire w;
+    w.nameCount = 0xffffffffu;
+    check(rejects(w), "a nameCount of 2^32 - 1 is rejected");
+
+    w = Wire();
+    w.nameCount = mcrt::DeepFrame::kMaxChannels + 1;
+    w.names.assign(w.nameCount, "C");
+    w.sampleFloats = w.nameCount;
+    w.samples.assign(w.nameCount, 0.0f);
+    check(rejects(w), "more channels than the protocol limit are rejected");
+
+    w = Wire();
+    w.names[2] = std::string(mcrt::DeepFrame::kMaxChannelNameLength + 1, 'A');
+    check(rejects(w), "a channel name longer than the protocol limit is rejected");
+
+    // A name length field claiming 4 GiB with nothing behind it.
+    w = Wire();
+    w.nameCount = 1;
+    w.names.clear();
+    std::vector<unsigned char> bytes = w.bytes();
+    const size_t nameAt = 3 * sizeof(uint32_t) + 8 * sizeof(int32_t) + sizeof(uint32_t);
+    bytes.resize(nameAt);
+    const uint32_t huge = 0xffffffffu;
+    bytes.insert(bytes.end(), reinterpret_cast<const unsigned char*>(&huge),
+                 reinterpret_cast<const unsigned char*>(&huge) + sizeof(huge));
+    check(rejects(bytes, bytes.size()), "a 4 GiB channel name length is rejected");
+}
+
+void
+testRejectsBadBands()
+{
+    Wire w;
+    w.width = mcrt::DeepFrame::kMaxDimension + 1;
+    w.counts.assign(w.width, 0);
+    w.sampleFloats = 0;
+    w.samples.clear();
+    check(rejects(w), "a frame wider than the protocol limit is rejected");
+
+    w = Wire();
+    w.bandIndex = 1;
+    check(rejects(w), "a band index past the band count is rejected");
+
+    w = Wire();
+    w.bandCount = 2;
+    check(rejects(w), "more bands than rows are rejected");
+
+    w = Wire();
+    w.rowBegin = 1;
+    w.counts.clear();
+    w.sampleFloats = 0;
+    w.samples.clear();
+    check(rejects(w), "an empty row range is rejected");
+
+    w = Wire();
+    w.rowBegin = 1;
+    w.rowEnd = 2;
+    check(rejects(w), "rows past the frame height are rejected");
+
+    w = Wire();
+    w.bandCount = 0;
+    check(rejects(w), "a frame without deep that carries rows is rejected");
+
+    w = Wire();
+    w.width = mcrt::DeepFrame::kMaxDimension;
+    w.height = mcrt::DeepFrame::kMaxDimension;
+    w.rowEnd = w.height;
+    w.counts.clear();
+    w.writeSampleFloats = false;
+    check(rejects(w), "a 2^32 pixel band whose counts never arrive is rejected without allocating them");
+}
+
+void
+testRejectsEveryTruncation()
+{
+    const std::vector<unsigned char> bytes = Wire().bytes();
+    int accepted = 0;
+    for (size_t size = 0; size < bytes.size(); ++size) {
+        accepted += rejects(bytes, size) ? 0 : 1;
+    }
+    check(accepted == 0, "the payload truncated at every byte is rejected");
+}
+
 } // namespace
 
 int
@@ -291,6 +453,11 @@ main()
     testThreeBandRoundTrip();
     testEmptyFrame();
     testRejectsMismatch();
+    testWireBaseline();
+    testRejectsHugeCounts();
+    testRejectsOversizedNames();
+    testRejectsBadBands();
+    testRejectsEveryTruncation();
     if (gFailures) {
         std::fprintf(stderr, "%d check(s) failed\n", gFailures);
         return 1;
